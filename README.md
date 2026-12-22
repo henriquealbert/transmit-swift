@@ -13,7 +13,7 @@ Tested against AdonisJS **7.6.0** with `@adonisjs/transmit` **3.0.2**, and Adoni
 Add the package in Xcode, or add it to `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/henriquealbert/transmit-swift.git", from: "0.1.2")
+.package(url: "https://github.com/henriquealbert/transmit-swift.git", from: "0.1.4")
 ```
 
 Add `.product(name: "Transmit", package: "transmit-swift")` to your target's dependencies.
