@@ -275,7 +275,7 @@ actor TransmitConnection {
     private var reconnectGeneration: UInt64 = 0
     private var handledReconnectGeneration: UInt64 = 0
     private var subscriptionErrors: [String: Error] = [:]
-    private var stateContinuations: [UUID: AsyncStream<TransmitClient.State>.Continuation] = [:]
+    private(set) var stateContinuations: [UUID: AsyncStream<TransmitClient.State>.Continuation] = [:]
     private(set) var subscriptionWaiters: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
 
     private enum Command: Sendable {

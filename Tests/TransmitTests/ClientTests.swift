@@ -853,9 +853,10 @@ final class ClientTests: XCTestCase {
             for await state in updates { states.append(state) }
             return states
         }
-        try await eventually { await client.state == .idle }
+        try await eventually { await client.connection.stateContinuations.count == 2 }
         cancelTask.cancel()
         _ = await cancelTask.result
+        try await eventually { await client.connection.stateContinuations.count == 1 }
         let stream = await client.messages(on: "a", as: Int.self)
         try await client.awaitSubscribed("a")
         await client.refreshAuthentication()
