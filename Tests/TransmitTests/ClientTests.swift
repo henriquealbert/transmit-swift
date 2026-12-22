@@ -21,7 +21,9 @@ actor FakeTransport {
     var delays: [UInt64] = []
     var failures = 0
     var openErrors: [TransmitError] = []
+    var sendErrors: [TransmitError] = []
     var sleepCancelled = false
+    var sleepCancelledCount = 0
     var denied = Set<String>()
     var openingPaused = false
     var openGate: CheckedContinuation<Void, Never>?
@@ -58,20 +60,22 @@ actor FakeTransport {
         if subscribePaused && request.url?.lastPathComponent == "subscribe" {
             try await withCheckedThrowingContinuation { subscribeGate = $0 }
         }
+        if !sendErrors.isEmpty { throw sendErrors.removeFirst() }
         if denied.contains(body(request)["channel"] ?? "") { throw TransmitError.httpStatus(403) }
     }
     func sleep(_ delay: UInt64) async throws {
         delays.append(delay)
         try await Task.sleep(nanoseconds: 5_000_000)
     }
-    func configure(failures: Int = 0, denied: Set<String> = [], paused: Bool = false, errors: [TransmitError] = []) {
+    func configure(failures: Int = 0, denied: Set<String> = [], paused: Bool = false, errors: [TransmitError] = [], sendErrors: [TransmitError] = []) {
         self.openErrors = errors
+        self.sendErrors = sendErrors
         self.failures = failures; self.denied = denied; self.openingPaused = paused
     }
     func waitForCancellation(_ delay: UInt64) async throws {
         delays.append(delay)
         do { try await Task.sleep(nanoseconds: 10_000_000_000) }
-        catch { sleepCancelled = true; throw error }
+        catch { sleepCancelled = true; sleepCancelledCount += 1; throw error }
     }
     func delayPostOnce(_ action: String) { delayedAction = action }
     func pauseSubscribe() { subscribePaused = true }
@@ -718,6 +722,189 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(delays.isEmpty)
         await client.close()
         _ = stream
+    }
+
+    func testRequestDecoratorAndPostTimeout() async throws {
+        let fake = FakeTransport()
+        actor Counter {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let counter = Counter()
+        let client = try TransmitClient(
+            baseURL: base,
+            requestTimeout: 12,
+            requestDecorator: { request in
+                let call = await counter.next()
+                request.setValue("pinned_transmit_affinity=node-\(call)", forHTTPHeaderField: "Cookie")
+                request.setValue("ask-ios", forHTTPHeaderField: "X-Client")
+            },
+            transport: fake.transport,
+            sleep: { try await fake.sleep($0) }
+        )
+        let stream = await client.messages(on: "chat", as: Int.self)
+        try await client.awaitSubscribed("chat")
+        await client.close()
+        let requests = await fake.requests
+        XCTAssertGreaterThanOrEqual(requests.count, 3)
+        for request in requests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Client"), "ask-ios")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Cookie")?.hasPrefix("pinned_transmit_affinity=node-") == true)
+            if request.httpMethod == "POST" {
+                XCTAssertEqual(request.timeoutInterval, 12)
+            } else {
+                XCTAssertNotEqual(request.timeoutInterval, 12)
+            }
+        }
+        _ = stream
+    }
+
+    func testSkipUndecodableAndRawMessages() async throws {
+        let fake = FakeTransport()
+        let client = try client(fake)
+        let tolerant = await client.messages(on: "events", as: Int.self, skipUndecodable: true)
+        let raw = await client.rawMessages(on: "events")
+        try await client.awaitSubscribed("events")
+        await fake.emit("data: {\"channel\":\"events\",\"payload\":\"not-an-int\"}")
+        await fake.emit("data: {\"channel\":\"events\",\"payload\":99}")
+        var tolerantIterator = tolerant.makeAsyncIterator()
+        var rawIterator = raw.makeAsyncIterator()
+        let decoded = try await tolerantIterator.next()
+        XCTAssertEqual(decoded, 99)
+        let firstRaw = try await rawIterator.next()
+        let secondRaw = try await rawIterator.next()
+        XCTAssertEqual(String(decoding: firstRaw ?? Data(), as: UTF8.self), "\"not-an-int\"")
+        XCTAssertEqual(String(decoding: secondRaw ?? Data(), as: UTF8.self), "99")
+        await client.close()
+    }
+
+    func testRefreshDuringBackoffCancelsSleepAndIgnoresStaleReconnect() async throws {
+        let fake = FakeTransport()
+        await fake.configure(failures: 1)
+        let client = try TransmitClient(
+            baseURL: base,
+            transport: fake.transport,
+            sleep: { try await fake.waitForCancellation($0) }
+        )
+        let stream = await client.messages(on: "a", as: Int.self)
+        try await eventually { await fake.delays.count == 1 }
+        await client.refreshAuthentication()
+        try await eventually { await fake.sleepCancelledCount == 1 }
+        try await eventually { await fake.count("subscribe") == 1 }
+        // Give the command loop time to dequeue the stale .reconnect(1) and ignore it.
+        await fake.emit("data: {\"channel\":\"a\",\"payload\":7}")
+        var iterator = stream.makeAsyncIterator()
+        let value = try await iterator.next()
+        XCTAssertEqual(value, 7)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let opens = await fake.count("events")
+        XCTAssertEqual(opens, 2, "Stale reconnect generated during backoff must be ignored after connecting")
+        await client.close()
+    }
+
+    func testForcedRefreshOn401ForGetAndPost() async throws {
+        actor Refresher {
+            var calls: [Bool] = []
+            func token(forceRefresh: Bool) -> String {
+                calls.append(forceRefresh)
+                return forceRefresh ? "fresh" : "stale"
+            }
+        }
+        let refresher = Refresher()
+        let fake = FakeTransport()
+        await fake.configure(errors: [.httpStatus(401)], sendErrors: [.httpStatus(401)])
+        let client = try TransmitClient(
+            baseURL: base,
+            refreshingTokenProvider: { await refresher.token(forceRefresh: $0) },
+            transport: fake.transport,
+            sleep: { try await fake.sleep($0) }
+        )
+        let stream = await client.messages(on: "private", as: Int.self)
+        try await client.awaitSubscribed("private")
+        let opens = await fake.count("events")
+        let subscribes = await fake.count("subscribe")
+        let delays = await fake.delays
+        let calls = await refresher.calls
+        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(subscribes, 2)
+        XCTAssertTrue(delays.isEmpty, "Forced 401 retries must happen immediately without backoff")
+        XCTAssertEqual(calls, [false, true, false, true])
+        await fake.emit("data: {\"channel\":\"private\",\"payload\":123}")
+        var iterator = stream.makeAsyncIterator()
+        let value = try await iterator.next()
+        XCTAssertEqual(value, 123)
+        await client.close()
+
+        // Ensure the public refreshingTokenProvider initializer is also covered.
+        let publicClient = try TransmitClient(baseURL: base, refreshingTokenProvider: { _ in nil })
+        await publicClient.close()
+    }
+
+    func testStateUpdatesEmitsTransitionsAndEndsOnClose() async throws {
+        let fake = FakeTransport()
+        let client = try client(fake)
+        let updates = await client.stateUpdates
+        let cancelled = await client.stateUpdates
+        let cancelTask = Task {
+            for await _ in cancelled {}
+        }
+        let collector = Task<[TransmitClient.State], Never> {
+            var states: [TransmitClient.State] = []
+            for await state in updates { states.append(state) }
+            return states
+        }
+        try await eventually { await client.state == .idle }
+        cancelTask.cancel()
+        _ = await cancelTask.result
+        let stream = await client.messages(on: "a", as: Int.self)
+        try await client.awaitSubscribed("a")
+        await client.refreshAuthentication()
+        try await eventually { await fake.count("subscribe") == 2 }
+        await client.close()
+        let states = await collector.value
+        XCTAssertEqual(states.first, .idle)
+        XCTAssertTrue(states.contains(.connecting))
+        XCTAssertTrue(states.contains(.connected))
+        XCTAssertTrue(states.contains(.reconnecting))
+        XCTAssertEqual(states.last, .closed)
+
+        let afterClose = await client.stateUpdates
+        var closedStates: [TransmitClient.State] = []
+        for await state in afterClose { closedStates.append(state) }
+        XCTAssertEqual(closedStates, [.closed])
+        _ = stream
+    }
+
+    func testRetryPolicyJitterAndMaxAttempts() async throws {
+        let clamped = RetryPolicy(baseDelay: -1, maxDelay: 0.5, jitter: 2.0, maxAttempts: 2)
+        XCTAssertEqual(clamped.baseDelay, 0)
+        XCTAssertEqual(clamped.maxDelay, 0.5)
+        XCTAssertEqual(clamped.jitter, 1)
+        XCTAssertEqual(clamped.delayNanoseconds(for: 1_000_000_000, random: { _ in 0.5 }), 500_000_000)
+
+        let jittered = RetryPolicy(baseDelay: 2, maxDelay: 10, jitter: 0.25)
+        let sample = jittered.delayNanoseconds(for: 2_000_000_000)
+        XCTAssertGreaterThanOrEqual(sample, 1_500_000_000)
+        XCTAssertLessThanOrEqual(sample, 2_500_000_000)
+
+        let fake = FakeTransport()
+        await fake.configure(failures: 10)
+        let client = try TransmitClient(
+            baseURL: base,
+            retryPolicy: RetryPolicy(baseDelay: 0.5, maxDelay: 2, jitter: 0, maxAttempts: 2),
+            transport: fake.transport,
+            sleep: { try await fake.sleep($0) }
+        )
+        let stream = await client.messages(on: "a", as: Int.self)
+        do { for try await _ in stream { XCTFail() }; XCTFail("Expected retry limit failure") }
+        catch { XCTAssertTrue(error is URLError) }
+        let opens = await fake.count("events")
+        let delays = await fake.delays
+        let state = await client.state
+        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(delays, [500_000_000])
+        XCTAssertEqual(state, .idle)
+        await client.close()
     }
 
 }

@@ -1,9 +1,51 @@
 import Foundation
 
+/// Configures reconnection backoff, optional jitter, and optional attempt limit.
+public struct RetryPolicy: Sendable, Equatable {
+    /// Initial delay between reconnection attempts, in seconds.
+    public var baseDelay: TimeInterval
+    /// Maximum delay between reconnection attempts, in seconds.
+    public var maxDelay: TimeInterval
+    /// Symmetric jitter fraction in `0...1` applied around the computed delay.
+    public var jitter: Double
+    /// Maximum consecutive failed open attempts before stopping; `nil` retries indefinitely.
+    public var maxAttempts: Int?
+
+    public static let `default` = RetryPolicy(baseDelay: 1, maxDelay: 30, jitter: 0, maxAttempts: nil)
+
+    public init(
+        baseDelay: TimeInterval = 1,
+        maxDelay: TimeInterval = 30,
+        jitter: Double = 0,
+        maxAttempts: Int? = nil
+    ) {
+        self.baseDelay = max(0, baseDelay)
+        self.maxDelay = max(self.baseDelay, maxDelay)
+        self.jitter = min(max(0, jitter), 1)
+        self.maxAttempts = maxAttempts
+    }
+
+    var baseDelayNanoseconds: UInt64 { UInt64(baseDelay * 1_000_000_000) }
+    var maxDelayNanoseconds: UInt64 { UInt64(maxDelay * 1_000_000_000) }
+
+    func delayNanoseconds(
+        for base: UInt64,
+        random: @Sendable (ClosedRange<Double>) -> Double = { Double.random(in: $0) }
+    ) -> UInt64 {
+        let baseSeconds = Double(base) / 1_000_000_000
+        let jittered = jitter == 0 ? baseSeconds : baseSeconds * random((1 - jitter)...(1 + jitter))
+        return UInt64(max(0, jittered) * 1_000_000_000)
+    }
+}
+
 /// A native AdonisJS Transmit client. Explicitly close for deterministic cleanup.
 /// Releasing the last client reference also schedules cancellation of its connection.
 public actor TransmitClient {
     public typealias TokenProvider = @Sendable () async throws -> String?
+    /// Receives `forceRefresh: true` once after an HTTP 401 before the failure is counted.
+    public typealias RefreshingTokenProvider = @Sendable (_ forceRefresh: Bool) async throws -> String?
+    /// Called before every GET and POST request after standard headers, body, and timeout are set.
+    public typealias RequestDecorator = @Sendable (inout URLRequest) async throws -> Void
 
     public enum State: Sendable, Equatable {
         case idle, connecting, connected, reconnecting, authenticationFailed, closed
@@ -15,8 +57,14 @@ public actor TransmitClient {
     let connection: TransmitConnection
 
     public var state: State { get async { await connection.state } }
+    /// Emits the current state immediately and each subsequent distinct transition until closed.
+    public var stateUpdates: AsyncStream<State> { get async { await connection.stateUpdates() } }
     /// The latest SSE opening failure; cleared when a stream opens successfully.
     public var lastError: (any Error)? { get async { await connection.lastError } }
+
+    private static func defaultSleep(_ nanoseconds: UInt64) async throws {
+        try await Task.sleep(nanoseconds: nanoseconds)
+    }
 
     /// The provider runs before every HTTP request. Inject a URLSession to configure
     /// SSE idle/read timeouts (90 seconds is a useful starting point) and networking.
@@ -24,19 +72,92 @@ public actor TransmitClient {
         baseURL: URL,
         tokenQueryParameter: String? = nil,
         session: URLSession = .shared,
+        requestTimeout: TimeInterval? = nil,
+        requestDecorator: RequestDecorator? = nil,
+        retryPolicy: RetryPolicy = .default,
         tokenProvider: @escaping TokenProvider = { nil }
     ) throws {
-        try self.init(baseURL: baseURL, tokenQueryParameter: tokenQueryParameter,
-                      tokenProvider: tokenProvider, transport: .live(session: session),
-                      sleep: { try await Task.sleep(nanoseconds: $0) })
+        try self.init(
+            baseURL: baseURL,
+            tokenQueryParameter: tokenQueryParameter,
+            requestTimeout: requestTimeout,
+            requestDecorator: requestDecorator,
+            retryPolicy: retryPolicy,
+            refreshingTokenProvider: { _ in try await tokenProvider() },
+            supportsForcedRefresh: false,
+            transport: .live(session: session),
+            sleep: Self.defaultSleep
+        )
     }
 
-    init(baseURL: URL, tokenQueryParameter: String? = nil,
-         tokenProvider: @escaping TokenProvider = { nil }, transport: Transport,
-         sleep: @escaping @Sendable (UInt64) async throws -> Void) throws {
-        connection = try TransmitConnection(baseURL: baseURL,
-            tokenQueryParameter: tokenQueryParameter, tokenProvider: tokenProvider,
-            transport: transport, sleep: sleep)
+    /// Uses a token provider that supports forced refresh on HTTP 401 (one forced retry per request).
+    public init(
+        baseURL: URL,
+        tokenQueryParameter: String? = nil,
+        session: URLSession = .shared,
+        requestTimeout: TimeInterval? = nil,
+        requestDecorator: RequestDecorator? = nil,
+        retryPolicy: RetryPolicy = .default,
+        refreshingTokenProvider: @escaping RefreshingTokenProvider
+    ) throws {
+        try self.init(
+            baseURL: baseURL,
+            tokenQueryParameter: tokenQueryParameter,
+            requestTimeout: requestTimeout,
+            requestDecorator: requestDecorator,
+            retryPolicy: retryPolicy,
+            refreshingTokenProvider: refreshingTokenProvider,
+            supportsForcedRefresh: true,
+            transport: .live(session: session),
+            sleep: Self.defaultSleep
+        )
+    }
+
+    init(
+        baseURL: URL,
+        tokenQueryParameter: String? = nil,
+        requestTimeout: TimeInterval? = nil,
+        requestDecorator: RequestDecorator? = nil,
+        retryPolicy: RetryPolicy = .default,
+        tokenProvider: @escaping TokenProvider = { nil },
+        transport: Transport,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void
+    ) throws {
+        try self.init(
+            baseURL: baseURL,
+            tokenQueryParameter: tokenQueryParameter,
+            requestTimeout: requestTimeout,
+            requestDecorator: requestDecorator,
+            retryPolicy: retryPolicy,
+            refreshingTokenProvider: { _ in try await tokenProvider() },
+            supportsForcedRefresh: false,
+            transport: transport,
+            sleep: sleep
+        )
+    }
+
+    init(
+        baseURL: URL,
+        tokenQueryParameter: String? = nil,
+        requestTimeout: TimeInterval? = nil,
+        requestDecorator: RequestDecorator? = nil,
+        retryPolicy: RetryPolicy = .default,
+        refreshingTokenProvider: @escaping RefreshingTokenProvider,
+        supportsForcedRefresh: Bool = true,
+        transport: Transport,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void
+    ) throws {
+        connection = try TransmitConnection(
+            baseURL: baseURL,
+            tokenQueryParameter: tokenQueryParameter,
+            requestTimeout: requestTimeout,
+            requestDecorator: requestDecorator,
+            retryPolicy: retryPolicy,
+            tokenProvider: refreshingTokenProvider,
+            supportsForcedRefresh: supportsForcedRefresh,
+            transport: transport,
+            sleep: sleep
+        )
     }
 
     deinit {
@@ -48,26 +169,50 @@ public actor TransmitClient {
     /// Starts connecting without subscribing to a channel; inspect `state` for readiness.
     public func connect() async { await connection.start() }
 
-    /// Each call creates an independent consumer; a channel shares one server subscription.
-    public func messages<Payload: Decodable & Sendable>(
-        on channel: String, as type: Payload.Type = Payload.self,
-        bufferingPolicy: AsyncThrowingStream<Payload, Error>.Continuation.BufferingPolicy = .unbounded
-    ) async -> AsyncThrowingStream<Payload, Error> {
+    private func subscribe<Element: Sendable>(
+        on channel: String,
+        bufferingPolicy: AsyncThrowingStream<Element, Error>.Continuation.BufferingPolicy,
+        receive: @escaping @Sendable (Data, AsyncThrowingStream<Element, Error>.Continuation) -> Void
+    ) async -> AsyncThrowingStream<Element, Error> {
         let id = UUID()
-        var continuation: AsyncThrowingStream<Payload, Error>.Continuation!
-        let stream = AsyncThrowingStream<Payload, Error>(bufferingPolicy: bufferingPolicy) { continuation = $0 }
+        var continuation: AsyncThrowingStream<Element, Error>.Continuation!
+        let stream = AsyncThrowingStream<Element, Error>(bufferingPolicy: bufferingPolicy) { continuation = $0 }
         let sink = continuation!
         sink.onTermination = { [weak connection] _ in
             Task { await connection?.remove(channel: channel, id: id) }
         }
-        await connection.add(channel: channel, id: id, sink: TransmitConnection.Sink(receive: { data in
+        await connection.add(channel: channel, id: id, sink: TransmitConnection.Sink(
+            receive: { data in receive(data, sink) },
+            finish: { error in sink.finish(throwing: error) }
+        ))
+        return stream
+    }
+
+    /// Each call creates an independent consumer; a channel shares one server subscription.
+    /// When `skipUndecodable` is `true`, payload decoding errors are ignored instead of finishing the stream.
+    public func messages<Payload: Decodable & Sendable>(
+        on channel: String,
+        as type: Payload.Type = Payload.self,
+        bufferingPolicy: AsyncThrowingStream<Payload, Error>.Continuation.BufferingPolicy = .unbounded,
+        skipUndecodable: Bool = false
+    ) async -> AsyncThrowingStream<Payload, Error> {
+        await subscribe(on: channel, bufferingPolicy: bufferingPolicy) { data, sink in
             do {
                 sink.yield(try JSONDecoder().decode(type, from: data))
             } catch {
-                sink.finish(throwing: error)
+                if !skipUndecodable { sink.finish(throwing: error) }
             }
-        }, finish: { error in sink.finish(throwing: error) }))
-        return stream
+        }
+    }
+
+    /// Delivers raw JSON-encoded payload bytes without decoding them into a Swift type.
+    public func rawMessages(
+        on channel: String,
+        bufferingPolicy: AsyncThrowingStream<Data, Error>.Continuation.BufferingPolicy = .unbounded
+    ) async -> AsyncThrowingStream<Data, Error> {
+        await subscribe(on: channel, bufferingPolicy: bufferingPolicy) { data, sink in
+            sink.yield(data)
+        }
     }
 
     /// Waits for a consumer and the current stream's successful subscribe POST.
@@ -111,22 +256,30 @@ actor TransmitConnection {
     private nonisolated let identity = StreamIdentity()
     nonisolated var uid: String { identity.uid }
     private let baseURL: URL
-    private let tokenProvider: TransmitClient.TokenProvider
+    private let tokenProvider: TransmitClient.RefreshingTokenProvider
+    private let supportsForcedRefresh: Bool
     private let tokenQueryParameter: String?
+    private let requestTimeout: TimeInterval?
+    private let requestDecorator: TransmitClient.RequestDecorator?
+    private let retryPolicy: RetryPolicy
     private let transport: Transport
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let commands: AsyncStream<Command>
     private let commandSink: AsyncStream<Command>.Continuation
     private var worker: Task<Void, Never>?
+    private var sleepTask: Task<Void, Error>?
     private var subscriptionRequest: Task<Void, Error>?
     private var channels: [String: [UUID: Sink]] = [:]
     private var subscribed: Set<String> = []
     private var streamGeneration = UUID()
+    private var reconnectGeneration: UInt64 = 0
+    private var handledReconnectGeneration: UInt64 = 0
     private var subscriptionErrors: [String: Error] = [:]
+    private var stateContinuations: [UUID: AsyncStream<TransmitClient.State>.Continuation] = [:]
     private(set) var subscriptionWaiters: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
 
     private enum Command: Sendable {
-        case reconcile(String), line(UUID, String), ended(UUID), reconnect
+        case reconcile(String), line(UUID, String), ended(UUID), reconnect(UInt64)
     }
 
     struct Sink: Sendable {
@@ -134,9 +287,17 @@ actor TransmitConnection {
         let finish: @Sendable (Error?) -> Void
     }
 
-    init(baseURL: URL, tokenQueryParameter: String?,
-         tokenProvider: @escaping TransmitClient.TokenProvider, transport: Transport,
-         sleep: @escaping @Sendable (UInt64) async throws -> Void) throws {
+    init(
+        baseURL: URL,
+        tokenQueryParameter: String?,
+        requestTimeout: TimeInterval?,
+        requestDecorator: TransmitClient.RequestDecorator?,
+        retryPolicy: RetryPolicy,
+        tokenProvider: @escaping TransmitClient.RefreshingTokenProvider,
+        supportsForcedRefresh: Bool,
+        transport: Transport,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void
+    ) throws {
         guard ["http", "https"].contains(baseURL.scheme), baseURL.host != nil,
               baseURL.query == nil, baseURL.fragment == nil,
               baseURL.user == nil, baseURL.password == nil else {
@@ -144,12 +305,45 @@ actor TransmitConnection {
         }
         self.baseURL = baseURL
         self.tokenQueryParameter = tokenQueryParameter
+        self.requestTimeout = requestTimeout
+        self.requestDecorator = requestDecorator
+        self.retryPolicy = retryPolicy
         self.tokenProvider = tokenProvider
+        self.supportsForcedRefresh = supportsForcedRefresh
         self.transport = transport
         self.sleep = sleep
         var continuation: AsyncStream<Command>.Continuation!
         self.commands = AsyncStream { continuation = $0 }
         self.commandSink = continuation
+    }
+
+    private func setState(_ newState: TransmitClient.State) {
+        guard state != newState else { return }
+        state = newState
+        for continuation in stateContinuations.values {
+            continuation.yield(newState)
+        }
+    }
+
+    func stateUpdates() -> AsyncStream<TransmitClient.State> {
+        let id = UUID()
+        var continuation: AsyncStream<TransmitClient.State>.Continuation!
+        let stream = AsyncStream<TransmitClient.State> { continuation = $0 }
+        let sink = continuation!
+        sink.onTermination = { [weak self] _ in
+            Task { await self?.removeStateListener(id) }
+        }
+        sink.yield(state)
+        if state == .closed {
+            sink.finish()
+        } else {
+            stateContinuations[id] = sink
+        }
+        return stream
+    }
+
+    private func removeStateListener(_ id: UUID) {
+        stateContinuations.removeValue(forKey: id)
     }
 
     func start() {
@@ -220,17 +414,19 @@ actor TransmitConnection {
 
     func refreshAuthentication() {
         if state == .authenticationFailed {
-            state = .idle
+            setState(.idle)
             lastError = nil
             start()
         } else {
             if state == .connected {
-                state = .reconnecting
+                setState(.reconnecting)
                 subscribed.removeAll()
                 streamGeneration = UUID()
                 subscriptionRequest?.cancel()
             }
-            commandSink.yield(.reconnect)
+            reconnectGeneration += 1
+            sleepTask?.cancel()
+            commandSink.yield(.reconnect(reconnectGeneration))
         }
     }
 
@@ -241,7 +437,10 @@ actor TransmitConnection {
 
     func close() async {
         guard state != .closed else { return }
-        state = .closed
+        setState(.closed)
+        let listeners = Array(stateContinuations.values)
+        stateContinuations.removeAll()
+        for listener in listeners { listener.finish() }
         streamGeneration = UUID()
         subscribed.removeAll()
         let active = Array(channels.keys)
@@ -249,6 +448,7 @@ actor TransmitConnection {
         subscriptionErrors.removeAll()
         resolveAllSubscriptionWaiters(error: TransmitError.closed)
         worker?.cancel()
+        sleepTask?.cancel()
         subscriptionRequest?.cancel()
         commandSink.finish()
         await worker?.value
@@ -274,9 +474,9 @@ actor TransmitConnection {
         for sink in sinks?.values ?? [:].values { sink.finish(error) }
     }
 
-    private func request(_ action: String, channel: String? = nil) async throws -> URLRequest {
+    private func request(_ action: String, channel: String? = nil, forceRefresh: Bool = false) async throws -> URLRequest {
         let uid = self.uid
-        let token = try await tokenProvider()
+        let token = try await tokenProvider(forceRefresh)
         var components = URLComponents(url: baseURL.appendingPathComponent("__transmit/\(action)"),
                                        resolvingAgainstBaseURL: false)!
         var query: [URLQueryItem] = []
@@ -291,14 +491,30 @@ actor TransmitConnection {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(["uid": uid, "channel": channel])
+            if let requestTimeout = requestTimeout { request.timeoutInterval = requestTimeout }
         } else {
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        }
+        if let requestDecorator = requestDecorator {
+            try await requestDecorator(&request)
         }
         return request
     }
 
     private func post(_ action: String, channel: String) async throws {
-        try await transport.send(request(action, channel: channel))
+        do {
+            try await transport.send(request(action, channel: channel))
+        } catch TransmitError.httpStatus(401) where supportsForcedRefresh {
+            try await transport.send(request(action, channel: channel, forceRefresh: true))
+        }
+    }
+
+    private func openStream() async throws -> EventConnection {
+        do {
+            return try await transport.open(request("events"))
+        } catch TransmitError.httpStatus(401) where supportsForcedRefresh {
+            return try await transport.open(request("events", forceRefresh: true))
+        }
     }
 
     private func reconcilePost(_ action: String, channel: String) async throws {
@@ -327,16 +543,17 @@ actor TransmitConnection {
     }
 
     private func run() async {
-        var delay: UInt64 = 1_000_000_000
+        var delay = retryPolicy.baseDelayNanoseconds
         var authenticationFailures = 0
+        var failedAttempts = 0
         var iterator = commands.makeAsyncIterator()
         while !Task.isCancelled {
             // Late cleanup of an old stream must never delete its replacement's UID mapping.
             identity.rotate()
-            state = state == .idle ? .connecting : .reconnecting
+            setState(state == .idle ? .connecting : .reconnecting)
             var reconnectImmediately = false
             do {
-                let connection = try await transport.open(request("events"))
+                let connection = try await openStream()
                 let generation = UUID()
                 streamGeneration = generation
                 let reader = Task {
@@ -347,10 +564,11 @@ actor TransmitConnection {
                 }
                 defer { reader.cancel(); connection.cancel(); subscribed.removeAll() }
                 try Task.checkCancellation()
-                delay = 1_000_000_000
+                delay = retryPolicy.baseDelayNanoseconds
                 authenticationFailures = 0
+                failedAttempts = 0
                 lastError = nil
-                state = .connected
+                setState(.connected)
                 for channel in Array(channels.keys) { await reconcile(channel) }
                 connectionLoop: while let command = await iterator.next() {
                     switch command {
@@ -360,9 +578,12 @@ actor TransmitConnection {
                         if source == streamGeneration, let event = SSEParser.parse(line) {
                             for sink in channels[event.channel]?.values ?? [:].values { sink.receive(event.payload) }
                         }
-                    case .reconnect:
-                        reconnectImmediately = true
-                        break connectionLoop
+                    case .reconnect(let generation):
+                        if generation > handledReconnectGeneration {
+                            handledReconnectGeneration = generation
+                            reconnectImmediately = true
+                            break connectionLoop
+                        }
                     case .ended(let source):
                         if source == streamGeneration { break connectionLoop }
                     }
@@ -370,22 +591,43 @@ actor TransmitConnection {
             } catch {
                 if Task.isCancelled { break }
                 lastError = error
+                failedAttempts += 1
                 switch error as? TransmitError {
                 case .httpStatus(401), .httpStatus(403): authenticationFailures += 1
                 default: authenticationFailures = 0
                 }
                 if authenticationFailures == 3 {
-                    state = .authenticationFailed
+                    setState(.authenticationFailed)
+                    for channel in Array(channels.keys) { finish(channel: channel, error: error) }
+                    resolveAllSubscriptionWaiters(error: error)
+                    break
+                }
+                if let maxAttempts = retryPolicy.maxAttempts, failedAttempts >= maxAttempts {
+                    setState(.idle)
                     for channel in Array(channels.keys) { finish(channel: channel, error: error) }
                     resolveAllSubscriptionWaiters(error: error)
                     break
                 }
             }
             if Task.isCancelled { break }
-            state = .reconnecting
+            setState(.reconnecting)
             if reconnectImmediately { continue }
-            do { try await sleep(delay) } catch { break }
-            delay = min(delay * 2, 30_000_000_000)
+            let currentGeneration = reconnectGeneration
+            let sleepDuration = retryPolicy.delayNanoseconds(for: delay)
+            let task = Task { try await sleep(sleepDuration) }
+            sleepTask = task
+            do {
+                try await task.value
+                sleepTask = nil
+            } catch {
+                sleepTask = nil
+                if reconnectGeneration > currentGeneration && !Task.isCancelled {
+                    handledReconnectGeneration = reconnectGeneration
+                    continue
+                }
+                break
+            }
+            delay = min(delay * 2, retryPolicy.maxDelayNanoseconds)
         }
         worker = nil
     }
