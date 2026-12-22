@@ -835,8 +835,15 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(value, 123)
         await client.close()
 
-        // Ensure the public refreshingTokenProvider initializer is also covered.
-        let publicClient = try TransmitClient(baseURL: base, refreshingTokenProvider: { _ in nil })
+        // Ensure the public refreshingTokenProvider initializer and its default sleep thunk are covered.
+        let publicClient = try TransmitClient(
+            baseURL: base,
+            retryPolicy: RetryPolicy(baseDelay: 0.01, maxDelay: 0.01, jitter: 0, maxAttempts: 2),
+            refreshingTokenProvider: { _ in throw URLError(.userAuthenticationRequired) }
+        )
+        let publicStream = await publicClient.messages(on: "a", as: Int.self)
+        do { for try await _ in publicStream { XCTFail() }; XCTFail() }
+        catch { XCTAssertTrue(error is URLError) }
         await publicClient.close()
     }
 
